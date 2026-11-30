@@ -1,0 +1,1 @@
+Agents are allowed to make GitHub pull requests but should not merge them. Only after human review should a pull request but merged
