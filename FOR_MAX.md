@@ -79,7 +79,8 @@ Apply the same significance check to the vector: if `confidence` isn't clearly a
 
 ## 5. The beacon (`IRBlinker`)
 
-- `IRBlinker.ino` currently uses `delay(417)`, which waits **milliseconds**, so it sends 417 ms of continuous carrier. That's bad here: the TSSP4038 wants short bursts with gaps, and `measureFrame()` needs a quiet gap to know where a burst ends. Switch to `delayMicroseconds(...)` or use a burst/gap pattern similar to the remote's.
+- `IRBlinker.ino` sends 417 µs bursts with 417 µs gaps (~1.2 kHz pattern, ~16 carrier cycles per burst), which suits the TSSP4038. It used to call `delay()` (milliseconds) by mistake, which sent 417 ms of continuous carrier; that's fixed.
+- With 417 µs gaps, `measureFrame()` (`QUIET_US` = 6 ms) sees the beacon as one never-ending frame and cuts it at `MAX_FRAME_US`. That still works (every sensor is measured over the same window), but for cleaner frames either add a longer pause every N bursts (e.g. 20 bursts, then 10 ms off) or measure over a fixed time window instead.
 - If you change the beacon's timing, check that `QUIET_US` is **longer than the longest gap inside a burst** and **shorter than the silence between bursts**, and keep `MAX_FRAME_US` above the burst length.
 
 ## 6. Tuning knobs (top of the sketch)
