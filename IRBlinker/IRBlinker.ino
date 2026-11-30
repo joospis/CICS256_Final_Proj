@@ -31,7 +31,7 @@ void setup() {
 void loop() {
   if (BURST_US == 0) return;         // continuous carrier: nothing to do
   CARRIER(DUTY_ON);
-  delay(BURST_US);// delayMicroseconds(BURST_US);
+  delayMicroseconds(BURST_US);
   CARRIER(0);
-  delay(GAP_US); //delayMicroseconds(GAP_US);
+  delayMicroseconds(GAP_US);
 }
