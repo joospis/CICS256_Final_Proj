@@ -59,11 +59,6 @@ float  rawHist[ROLLING_FRAMES][NUM_SENSORS];      // calibrated LOW time per fra
 size_t histCount = 0;
 size_t histHead  = 0;
 
-void clearHistory() {
-  histCount = 0;
-  histHead = 0;
-}
-
 // Calibration accumulation.
 bool   calibrating = false;
 size_t calCount    = 0;
@@ -83,19 +78,10 @@ inline uint32_t readLowBits() {
 }
 
 // Wait for a frame to start on any sensor, then sample all sensors until the
-// frame ends. Reject a missing quiet boundary (e.g. a stuck-LOW output).
+// frame ends. Returns false if no frame arrived within WAIT_MS.
 bool measureFrame(float lowUs[]) {
-  static bool needQuiet = false;
   uint32_t waitStart = millis();
-  uint32_t lastActive = micros();
-  while (true) {
-    uint32_t bits = readLowBits();
-    if (bits) {
-      if (!needQuiet) break;
-      lastActive = micros();
-    } else if (micros() - lastActive >= QUIET_US) {
-      needQuiet = false;
-    }
+  while (!readLowBits()) {
     if (millis() - waitStart > WAIT_MS) return false;
   }
 
@@ -111,11 +97,6 @@ bool measureFrame(float lowUs[]) {
     samples++;
     now = micros();
     if (bits) lastLow = now;
-  }
-
-  if (now - start >= MAX_FRAME_US) {
-    needQuiet = true;
-    return false;
   }
 
   float usPerSample = samples ? (float)(now - start) / samples : 0.0f;
@@ -157,10 +138,9 @@ void handleSerial() {
       Serial.printf(">> Calibrating: hold PLAY with the remote centered between the sensors (%u frames)...\n",
                     (unsigned)CAL_FRAMES);
     } else if (c == 'r' || c == 'R') {
-      calibrating = false;
       for (size_t i = 0; i < NUM_SENSORS; i++) gain[i] = 1.0f;
       saveCalibration();
-      clearHistory();
+      histCount = 0;
       Serial.println(">> Calibration reset.");
       printGains();
     }
@@ -190,7 +170,7 @@ void calibrationStep(const float raw[]) {
   }
   printGains();
   calibrating = false;
-  clearHistory();
+  histCount = 0;
 }
 
 void setup() {
@@ -212,15 +192,12 @@ void loop() {
 
   float raw[NUM_SENSORS];
   if (!measureFrame(raw)) {
-    clearHistory();
-    if (!calibrating) Serial.println("no complete frame");
+    histCount = 0;                            // start a fresh window on the next press
+    if (!calibrating) Serial.println("no signal");
     return;
   }
 
-  if (calibrating) {
-    if (raw[0] + raw[1] >= MIN_FRAME_US) calibrationStep(raw);
-    return;
-  }
+  if (calibrating) { calibrationStep(raw); return; }
 
   float cal[NUM_SENSORS];
   float total = 0;
@@ -234,22 +211,19 @@ void loop() {
   if (histCount < ROLLING_FRAMES) histCount++;
 
   // Rolling mean + standard error of d (window is small; just recompute).
-  float sumD = 0, avg[NUM_SENSORS] = {0};
+  float sumD = 0, sumD2 = 0, avg[NUM_SENSORS] = {0};
   for (size_t k = 0; k < histCount; k++) {
     sumD  += diffHist[k];
+    sumD2 += diffHist[k] * diffHist[k];
     for (size_t i = 0; i < NUM_SENSORS; i++) avg[i] += rawHist[k][i];
   }
   float n    = (float)histCount;
   float mean = sumD / n;
   for (size_t i = 0; i < NUM_SENSORS; i++) avg[i] /= n;
 
-  float sumSquaredError = 0;
-  for (size_t k = 0; k < histCount; k++) {
-    float error = diffHist[k] - mean;
-    sumSquaredError += error * error;
-  }
-  float sem = histCount > 1 ? sqrtf(sumSquaredError / (n * (n - 1))) : 0.0f;
-  float z = sem > 0 ? mean / sem : (mean == 0 ? 0 : copysignf(INFINITY, mean));
+  float var  = histCount > 1 ? (sumD2 - n * mean * mean) / (n - 1) : 0.0f;
+  float sem  = sqrtf(max(var, 0.0f) / n);
+  float z    = sem > 1e-6f ? mean / sem : 0.0f;
 
   // share: 1.00 = all on S1, 0.50 = equal, 0.00 = all on S2
   float share = 0.5f + 0.5f * mean;

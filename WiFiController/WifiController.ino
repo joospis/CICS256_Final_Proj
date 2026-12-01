@@ -1,9 +1,6 @@
 #include <Arduino.h>
 #include <WiFi.h>
-#include <atomic>
 #include <WebServer.h>
-#include "BeaconRing.h"
-#include "FollowDrive.h"
 
 // ---------------------------------------------------------------------------
 // Pin map: ESP32 GPIO -> DRV8833 inputs
@@ -28,17 +25,8 @@ const char *AP_PASS = "robot1234";
 const unsigned long COMMAND_TIMEOUT_MS = 600;
 
 WebServer server(80);
+unsigned long lastCommandMs = 0;
 bool moving = false;
-struct DriveCommand {
-  unsigned long receivedMs;
-  bool follow;
-  int speed;
-  WheelSpeeds wheels;
-};
-
-QueueHandle_t commands;
-DriveCommand active = {};
-std::atomic<bool> calibrationLock(false);
 
 // ---------------------------------------------------------------------------
 // Motor control
@@ -115,7 +103,6 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
   <button id="r" data-d="r">&#10227;<br>Right</button>
   <button id="b" data-d="b">&#9660;<br>Back</button>
 </div>
-<p><button type="button" data-d="follow" style="padding:12px 18px">Hold to follow beacon</button></p>
 <div>Speed: <span id="sv">200</span></div>
 <input id="speed" type="range" min="80" max="255" value="200">
 <div id="status">Ready</div>
@@ -128,7 +115,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
   speedEl.oninput = () => sv.textContent = speedEl.value;
 
   function send(d) {
-    fetch('/cmd?d=' + d + '&s=' + speedEl.value, {cache: 'no-store'})
+    fetch('/cmd?d=' + d + '&s=' + speedEl.value)
       .then(r => r.text()).then(t => statusEl.textContent = t)
       .catch(() => statusEl.textContent = 'Connection lost');
   }
@@ -166,27 +153,16 @@ void handleRoot() { server.send_P(200, "text/html", INDEX_HTML); }
 void handleCmd() {
   String d = server.arg("d");
   int s = server.hasArg("s") ? constrain(server.arg("s").toInt(), 0, 255) : 200;
-  DriveCommand cmd = {millis(), false, s, {0, 0}};
   const char *label;
-  if (calibrationLock.load()) label = "Calibrating: rotate the chassis by hand";
-  else if (d == "follow") { cmd.follow = true; label = "Following when direction is clear"; }
-  else if (d == "f") { cmd.wheels = { s,  s}; label = "Forward"; }
-  else if (d == "b") { cmd.wheels = {-s, -s}; label = "Backward"; }
-  else if (d == "l") { cmd.wheels = {-s,  s}; label = "Rotate left"; }
-  else if (d == "r") { cmd.wheels = { s, -s}; label = "Rotate right"; }
-  else label = "Stopped";
 
-  xQueueOverwrite(commands, &cmd);
+  if (d == "f")      { drive( s,  s); label = "Forward"; }
+  else if (d == "b") { drive(-s, -s); label = "Backward"; }
+  else if (d == "l") { drive(-s,  s); label = "Rotate left"; }   // left wheel back, right wheel forward
+  else if (d == "r") { drive( s, -s); label = "Rotate right"; }  // left wheel forward, right wheel back
+  else               { stopMotors();  label = "Stopped"; }
+
+  lastCommandMs = millis();
   server.send(200, "text/plain", label);
-}
-
-// WebServer can block on a slow client. Only the control loop owns the ring
-// and motor outputs, so it can stop the wheels while HTTP is waiting.
-void serveController(void *) {
-  for (;;) {
-    server.handleClient();
-    delay(1);
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -195,7 +171,6 @@ void setup() {
 
   setupPwm();
   stopMotors();
-  beacon::begin();
 
   delay(500);
   Serial.println();
@@ -216,38 +191,15 @@ void setup() {
   server.on("/", handleRoot);
   server.on("/cmd", handleCmd);
   server.onNotFound([]() { server.send(404, "text/plain", "Not found"); });
-  commands = xQueueCreate(1, sizeof(DriveCommand));
   server.begin();
-  if (!commands || xTaskCreatePinnedToCore(serveController, "robot-http", 8192,
-                                           nullptr, 1, nullptr, 0) != pdPASS) {
-    Serial.println("Controller unavailable: could not start HTTP command handling.");
-  }
 }
 
 void loop() {
-  beacon::poll();
-  bool locked = beacon::calibrating();
-  calibrationLock.store(locked);
-  DriveCommand next;
-  bool received = commands && xQueueReceive(commands, &next, 0) == pdTRUE;
-  if (received) {
-    if (next.follow && !active.follow) beacon::clear();
-    active = next;
-  }
+  server.handleClient();
 
-  if (locked || millis() - active.receivedMs > COMMAND_TIMEOUT_MS) {
-    active.follow = false;
-    if (moving) stopMotors();
-  } else if (active.follow) {
-    const beacon::Reading &target = beacon::reading();
-    if (target.clearDirection) {
-      WheelSpeeds speeds = followHeading(target.headingDeg, active.speed);
-      drive(speeds.left, speeds.right);
-    } else if (moving) {
-      stopMotors();
-    }
-  } else if (received) {
-    drive(active.wheels.left, active.wheels.right);
+  // Safety: stop if commands stop arriving while moving
+  if (moving && millis() - lastCommandMs > COMMAND_TIMEOUT_MS) {
+    stopMotors();
   }
 
   // Heartbeat so you can confirm in the Serial Monitor that the AP is alive
@@ -256,5 +208,4 @@ void loop() {
     lastStatus = millis();
     Serial.printf("AP \"%s\" up, %d client(s) connected\n", AP_SSID, WiFi.softAPgetStationNum());
   }
-  beacon::waitForInput();
 }
