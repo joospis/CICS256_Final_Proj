@@ -38,6 +38,8 @@ Hold the remote centered between the sensors, then send `c` over serial. It aver
 
 ## 4. Extending to 8 sensors
 
+> **Implemented in `IRRingTest/`**: the vector-sum heading, spin/circle calibration, and a guided pass/fail test of every receiver with the iPod remote. Wiring is in `sensor-pinout-table.png` (R1–R8 = GPIO 32, 33, 34, 35, 36, 39, 25, 26). On the robot **R5 faces the front and R1 the back**, numbered clockwise.
+
 ### Layout
 Put the 8 sensors in a ring at 45° spacing: sensor *i* faces angle θᵢ = i × 45°, with sensor 0 facing the robot's front. **Most of the direction information comes from the sensors facing different ways**, not from their spacing. Put an **opaque wall between neighbours** (`ir_sensor_mount`) so each one mostly sees its own sector. That makes the differences much larger than in the side-by-side test.
 
