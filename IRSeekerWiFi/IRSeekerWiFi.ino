@@ -15,6 +15,18 @@
 //
 // Calibration gains are shared with IRRingTest (same flash namespace), so a
 // calibration done in either sketch is used by both.
+//
+// Emitter: IRBlinkerDimmer. Every cycle it sends the same short 38 kHz burst
+// pattern at each of its brightness levels, brightest first, in fixed time slots:
+//
+//   |<-- slot 1 (bright) -->|<-- slot 2 -->|<-- slot 3 (dim) -->|<--- idle --->|
+//     4 bursts, then a gap     same, dimmer   same, dimmest        15 ms
+//
+// The receiver measures every receiver's LOW time in each slot, then uses ONLY the
+// slot in which the FEWEST receivers were activated (at least one). Up close the
+// bright slots light up the whole ring through reflections; the dim slot only
+// reaches the receivers that actually face the beacon, so that's the one that
+// carries direction. Far away only the bright slot gets through and it's used.
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -65,7 +77,7 @@ const float    ARC_MAX_DEG     = 30.0f;
 const float    ARC_INNER_MIN   = 0.5f;    // inner wheel at the edge of the arc zone = 50 % of the outer
 const int      MIN_PWM         = 90;      // inner wheel on an arc never goes below this (N20 stalls)
 const uint32_t SETTLE_MS       = 250;
-const size_t   CONTROL_FRAMES  = 2;       // newest ~0.2 s only, so the heading doesn't lag the robot
+const size_t   CONTROL_FRAMES  = 4;       // newest ~0.12 s only, so the heading doesn't lag the robot
 const uint32_t SIGNAL_LOST_MS  = 400;     // no frame for this long = no signal
 const float    STEER_MAX_UNCERT_DEG = 30.0f; // the CONTROL_FRAMES must agree this well to steer
 
@@ -87,12 +99,21 @@ const Receiver RING[] = {
 };
 const size_t N = sizeof(RING) / sizeof(RING[0]);
 
-const uint32_t WAIT_MS        = 150;     // NEC repeats every ~108 ms; shorter than IRRingTest so control reacts fast
-const uint32_t QUIET_US       = 6000;
-const uint32_t MAX_FRAME_US   = 100000;
-const float    MIN_TOTAL_US   = 300.0f;
+// Beacon protocol: MUST match IRBlinkerDimmer
+const size_t   NUM_LEVELS      = 3;      // brightness slots per cycle, brightest first
+const uint32_t BEACON_BURST_US = 417;    // carrier on (and off) time of one burst
+const uint32_t BURSTS_PER_SLOT = 4;
+const uint32_t SLOT_PERIOD_US  = 5000;   // slot start to slot start
+const uint32_t SLOT_ON_US      = BURSTS_PER_SLOT * BEACON_BURST_US;   // carrier-on time per slot
 
-const size_t   ROLLING_FRAMES = 10;      // terminal heading/bars window
+// Receiving
+const uint32_t SLOT_EARLY_US   = 800;    // slot i window = [i*P - 800, (i+1)*P - 800) after the trigger
+const uint32_t ARM_QUIET_US    = 8000;   // silence needed before a trigger (longer than any in-cycle gap)
+const uint32_t WAIT_MS         = 100;    // one cycle is ~30 ms; nothing for this long = no signal
+const float    ACTIVE_FRAC     = 0.3f;
+static_assert(NUM_LEVELS == 3, "HeadingState::counts and the /poll JSON assume 3 levels");   // receiver "activated" in a slot if LOW >= 30 % of SLOT_ON_US
+
+const size_t   ROLLING_FRAMES = 15;      // terminal heading/bars window (~0.45 s)
 const size_t   MIN_FRAMES     = 3;
 const float    MIN_CONFIDENCE = 0.05f;
 const float    MAX_UNCERT_DEG = 15.0f;
@@ -143,6 +164,8 @@ struct HeadingState {
   float    heading, uncert, conf, total;
   int      strongest;
   size_t   n;
+  int      level;               // beacon slot used by the latest frame, 0 = brightest
+  uint8_t  counts[3];           // receivers activated in each slot (NUM_LEVELS, declared below)
 };
 HeadingState hstate = {};  // guarded by stateMux
 
@@ -160,7 +183,13 @@ enum FrameResult { FRAME_NONE, FRAME_WEAK, FRAME_OK };
 enum Mode { MODE_PAUSED, MODE_HEADING, MODE_BARS };
 Mode mode = MODE_HEADING;
 
-struct Frame { float s[N]; float total; float x, y; };
+struct Frame {
+  float   s[N];                 // calibrated LOW time per receiver in the chosen slot, us
+  float   total;
+  float   x, y;                 // normalized direction vector
+  int8_t  level;                // chosen slot, 0 = brightest
+  uint8_t counts[NUM_LEVELS];   // receivers activated in each slot
+};
 
 struct Stats {
   size_t n;
@@ -310,36 +339,65 @@ inline uint32_t readLowBits() {
   return bits;
 }
 
-bool measureFrame(float lowUs[]) {
-  uint32_t waitStart = millis();
+// One beacon cycle: LOW time (raw us) of every receiver in every brightness slot.
+// The trigger is the first LOW on any receiver after ARM_QUIET_US of silence, i.e.
+// the start of the first slot anyone can see (normally the brightest).
+bool measureFrame(float lowUs[][N]) {
+  uint32_t t0 = millis();
+
+  uint32_t quietStart = micros();
+  while (true) {
+    if (readLowBits()) quietStart = micros();
+    else if (micros() - quietStart >= ARM_QUIET_US) break;
+    if (millis() - t0 > WAIT_MS) return false;
+  }
   while (!readLowBits()) {
-    if (millis() - waitStart > WAIT_MS) return false;
+    if (millis() - t0 > WAIT_MS) return false;
   }
 
-  uint32_t lowCount[N] = {0};
-  uint32_t samples = 0;
-  uint32_t start = micros(), lastLow = start, now = start;
-
-  while (now - lastLow < QUIET_US && now - start < MAX_FRAME_US) {
+  uint32_t lowCount[NUM_LEVELS][N] = {};
+  uint32_t samples[NUM_LEVELS] = {};
+  const uint32_t windowUs = NUM_LEVELS * SLOT_PERIOD_US - SLOT_EARLY_US;
+  uint32_t start = micros(), t;
+  while ((t = micros() - start) < windowUs) {
     uint32_t bits = readLowBits();
-    for (size_t i = 0; i < N; i++) lowCount[i] += (bits >> i) & 1u;
-    samples++;
-    now = micros();
-    if (bits) lastLow = now;
+    size_t slot = min((size_t)((t + SLOT_EARLY_US) / SLOT_PERIOD_US), NUM_LEVELS - 1);
+    for (size_t i = 0; i < N; i++) lowCount[slot][i] += (bits >> i) & 1u;
+    samples[slot]++;
   }
 
-  float usPerSample = samples ? (float)(now - start) / samples : 0.0f;
-  for (size_t i = 0; i < N; i++) lowUs[i] = lowCount[i] * usPerSample;
+  for (size_t L = 0; L < NUM_LEVELS; L++) {
+    float slotUs = (L == 0) ? SLOT_PERIOD_US - SLOT_EARLY_US : SLOT_PERIOD_US;
+    float usPerSample = samples[L] ? slotUs / samples[L] : 0.0f;
+    for (size_t i = 0; i < N; i++) lowUs[L][i] = lowCount[L][i] * usPerSample;
+  }
   return true;
 }
 
+// The slot with the fewest activated receivers (at least one); ties go to the
+// dimmer slot. g = gains, or nullptr for raw. Returns -1 if nothing was activated.
+int pickLevel(const float lowUs[][N], const float* g, uint8_t counts[]) {
+  const float activeUs = ACTIVE_FRAC * SLOT_ON_US;
+  int best = -1;
+  uint8_t bestCount = 255;
+  for (size_t L = 0; L < NUM_LEVELS; L++) {
+    uint8_t c = 0;
+    for (size_t i = 0; i < N; i++) c += lowUs[L][i] * (g ? g[i] : 1.0f) >= activeUs;
+    counts[L] = c;
+    if (c > 0 && c <= bestCount) { best = L; bestCount = c; }
+  }
+  return best;
+}
+
 FrameResult readFrame(Frame& f) {
-  float raw[N];
+  float raw[NUM_LEVELS][N];
   if (!measureFrame(raw)) return FRAME_NONE;
 
+  f.level = pickLevel(raw, gain, f.counts);
+  if (f.level < 0) return FRAME_WEAK;   // only glitches, no receiver properly activated
+
   f.total = 0;
-  for (size_t i = 0; i < N; i++) { f.s[i] = raw[i] * gain[i]; f.total += f.s[i]; }
-  if (f.total < MIN_TOTAL_US) return FRAME_WEAK;
+  for (size_t i = 0; i < N; i++) { f.s[i] = raw[f.level][i] * gain[i]; f.total += f.s[i]; }
 
   // The TSSP outputs are on/off, so at short range or with reflections every
   // receiver sees nearly the same LOW time. That common part points nowhere
@@ -446,7 +504,7 @@ void printGains() {
 // Tests (from IRRingTest). These block loop(), so seek is switched off first.
 // ===========================================================================
 bool runIdleCheck() {
-  logln("\n=== Idle check: do NOT press the remote ===");
+  logln("\n=== Idle check: beacon OFF ===");
   delay(300);
 
   uint32_t lowCount[N] = {0}, samples = 0;
@@ -477,13 +535,13 @@ void runGuidedTest() {
   r.window = TEST_FRAMES;
 
   logln("\n=== Guided ring test ===");
-  logln("Stand ~1 m away, remote at sensor height. For each receiver, aim straight at it");
-  logln("from the direction it faces, hold PLAY, then press Enter. (s = skip, q = quit)");
+  logln("Stand ~1 m away, beacon at sensor height. For each receiver, aim straight at it");
+  logln("from the direction it faces, then press Enter. (s = skip, q = quit)");
 
   for (size_t k = 0; k < N; k++) res[k] = {};
 
   for (size_t k = 0; k < N; k++) {
-    logf("\n[%u/%u] Aim at %s (faces %.0f deg, %s). Hold PLAY + Enter > ",
+    logf("\n[%u/%u] Aim at %s (faces %.0f deg, %s). Enter > ",
          (unsigned)(k + 1), (unsigned)N, RING[k].name, RING[k].angleDeg, dirName(RING[k].angleDeg));
     char c = waitKey();
     if (c == 'q') { logln("quit"); break; }
@@ -499,7 +557,7 @@ void runGuidedTest() {
     logln();
 
     if (r.count < MIN_FRAMES) {
-      logln("  no signal - is PLAY held and the remote aimed at the ring?");
+      logln("  no signal - is the beacon on and aimed at the ring?");
       continue;
     }
 
@@ -555,8 +613,8 @@ void runGuidedTest() {
 
 void runCalibration() {
   logln("\n=== Calibration ===");
-  logf("Hold PLAY and walk the remote in a slow, full circle around the ring at a constant\n"
-       "distance (~1 m), aimed at the center, for %u s. (Or keep the remote still and spin\n"
+  logf("With the beacon on, walk it in a slow, full circle around the ring at a constant\n"
+       "distance (~1 m), aimed at the center, for %u s. (Or keep the beacon still and spin\n"
        "the robot in place.) Press Enter to start, q to cancel > ", (unsigned)(CAL_MS / 1000));
   if (waitKey() == 'q') { logln("cancelled"); return; }
   logln("GO");
@@ -564,9 +622,11 @@ void runCalibration() {
   double sum[N] = {0};
   uint32_t frames = 0, t0 = millis(), lastPrint = 0;
   while (millis() - t0 < CAL_MS) {
-    float raw[N];
-    if (measureFrame(raw)) {
-      for (size_t i = 0; i < N; i++) sum[i] += raw[i];
+    float raw[NUM_LEVELS][N];
+    uint8_t counts[NUM_LEVELS];
+    int L;
+    if (measureFrame(raw) && (L = pickLevel(raw, nullptr, counts)) >= 0) {
+      for (size_t i = 0; i < N; i++) sum[i] += raw[L][i];
       frames++;
     }
     uint32_t sec = (millis() - t0) / 1000;
@@ -607,7 +667,7 @@ void runCalibration() {
 bool silent = false;
 uint32_t lastLivePrint = 0;
 
-void publishHeading(bool valid, bool good, const Stats* st) {
+void publishHeading(bool valid, bool good, const Stats* st, const Frame* f) {
   uint32_t now = millis();
   portENTER_CRITICAL(&stateMux);
   hstate.valid = valid;
@@ -621,6 +681,8 @@ void publishHeading(bool valid, bool good, const Stats* st) {
     hstate.total     = st->total;
     hstate.strongest = st->strongest;
     hstate.n         = st->n;
+    hstate.level     = f->level;
+    for (size_t L = 0; L < NUM_LEVELS; L++) hstate.counts[L] = f->counts[L];
   }
   portEXIT_CRITICAL(&stateMux);
 }
@@ -706,8 +768,8 @@ void senseStep() {
   // Controller
   Stats cs = ctl.stats();
   bool good = cs.n >= 2 && cs.confidence >= MIN_CONFIDENCE && cs.uncertDeg <= STEER_MAX_UNCERT_DEG;
-  if (fr == FRAME_OK)        publishHeading(true, good, &cs);
-  else if (fr == FRAME_NONE) publishHeading(false, false, (const Stats*)nullptr);
+  if (fr == FRAME_OK)        publishHeading(true, good, &cs, &f);
+  else if (fr == FRAME_NONE) publishHeading(false, false, (const Stats*)nullptr, (const Frame*)nullptr);
 
   static bool wasSeek = false;
   if (seekMode != wasSeek) { wasSeek = seekMode; seekReset(); }
@@ -737,15 +799,16 @@ void senseStep() {
     for (size_t i = 0; i < N; i++)
       p += snprintf(line + p, sizeof(line) - p, "%s %3.0f  ", RING[i].name,
                     mx > 0 ? 100.0f * st.avgS[i] / mx : 0.0f);
-    logf("%s| strongest %s  total %6.0f us\n", line, RING[st.strongest].name, st.total);
+    logf("%s| strongest %s  lvl %d  act %u/%u/%u\n", line, RING[st.strongest].name,
+         f.level + 1, f.counts[0], f.counts[1], f.counts[2]);
     return;
   }
 
   bool sure = st.confidence >= MIN_CONFIDENCE && st.uncertDeg <= MAX_UNCERT_DEG;
-  logf("heading %+7.1f deg +/- %4.1f  conf %.2f  %-11s nearest %s  strongest %s  [%2u]%s\n",
+  logf("heading %+7.1f deg +/- %4.1f  conf %.2f  %-11s nearest %s  strongest %s  lvl %d  act %u/%u/%u%s\n",
        st.headingDeg, st.uncertDeg, st.confidence, dirName(st.headingDeg),
        RING[nearestReceiver(st.headingDeg)].name, RING[st.strongest].name,
-       (unsigned)st.n, sure ? "" : "  (uncertain)");
+       f.level + 1, f.counts[0], f.counts[1], f.counts[2], sure ? "" : "  (uncertain)");
 }
 
 void printHelp() {
@@ -881,11 +944,12 @@ void handlePoll() {
   snprintf(buf, sizeof(buf),
            "{\"boot\":%u,\"next\":%u,\"more\":%s,\"seek\":%s,\"sig\":%s,\"good\":%s,\"age\":%ld,\"act\":\"%s\",\"h\":%.1f,\"u\":%.1f,"
            "\"cf\":%.2f,\"tot\":%.0f,\"st\":\"%s\",\"L\":%d,\"R\":%d,"
-           "\"drv\":%d,\"trn\":%d,\"dz\":%.0f,\"log\":",
+           "\"drv\":%d,\"trn\":%d,\"dz\":%.0f,\"lv\":%d,\"cn\":[%u,%u,%u],\"log\":",
            (unsigned)bootId, (unsigned)(from + len), (from + len < end) ? "true" : "false",
            seekMode ? "true" : "false", sig ? "true" : "false", good ? "true" : "false", age, (const char*)seekAction, hs.heading, hs.uncert, hs.conf,
            hs.total, hs.strongest >= 0 ? RING[hs.strongest].name : "-", l, r,
-           (int)driveSpeed, (int)turnSpeed, (float)deadZoneDeg);
+           (int)driveSpeed, (int)turnSpeed, (float)deadZoneDeg,
+           hs.level + 1, hs.counts[0], hs.counts[1], hs.counts[2]);
   out += buf;
   appendJsonString(out, chunk, len);
   out += '}';

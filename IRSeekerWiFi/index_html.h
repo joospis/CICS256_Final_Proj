@@ -179,7 +179,8 @@ function showState(s) {
     needle.setAttribute('transform', `rotate(${s.h})`);
     needle.setAttribute('opacity', s.good ? 1 : 0.35);
     $('info').innerHTML = `heading ${s.h.toFixed(0)}&deg; &plusmn;${s.u.toFixed(0)} &nbsp;conf ${s.cf.toFixed(2)}<br>` +
-      `strongest ${s.st} &nbsp;total ${s.tot.toFixed(0)} us<br>` +
+      `strongest ${s.st} &nbsp;level ${s.lv} of 3 (1 = brightest)<br>` +
+      `receivers active per level: ${s.cn.join(' / ')}<br>` +
       (s.good ? 'steady - OK to steer' : '<span style="color:#f5a623">too uncertain to steer</span>') +
       `<br>${motors}`;
   } else {

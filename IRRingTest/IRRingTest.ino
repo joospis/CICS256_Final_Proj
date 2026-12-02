@@ -8,7 +8,8 @@
 //     All 8 are latched in the same register read so they're compared on the
 //     identical instant.
 //   - Strengths are multiplied by per-receiver calibration gains (in flash).
-//   - Direction = weighted vector sum of the receivers' facing angles,
+//   - Direction = weighted vector sum of the receivers' facing angles, after
+//     subtracting the weakest receiver (the signal every receiver sees),
 //     normalized per frame, averaged over a rolling window as (x, y).
 //
 // Serial commands (type a letter + Enter in the monitor):
@@ -202,11 +203,23 @@ FrameResult readFrame(Frame& f) {
   for (size_t i = 0; i < N; i++) { f.s[i] = raw[i] * gain[i]; f.total += f.s[i]; }
   if (f.total < MIN_TOTAL_US) return FRAME_WEAK;
 
+  // The TSSP outputs are on/off, so at short range or with reflections every
+  // receiver sees nearly the same LOW time. That common part points nowhere
+  // (8 evenly spaced unit vectors sum to zero) but it makes the normalized
+  // vector tiny, so confidence reads ~0 even when the heading is right.
+  // Subtract the weakest receiver first: the heading is unchanged, and the
+  // vector length now measures how directional the *differences* are.
+  float floorUs = f.s[0];
+  for (size_t i = 1; i < N; i++) floorUs = min(floorUs, f.s[i]);
+  float contrast = f.total - N * floorUs;
+
   f.x = f.y = 0;
-  for (size_t i = 0; i < N; i++) {
-    float w = f.s[i] / f.total;
-    f.x += w * cosA[i];
-    f.y += w * sinA[i];
+  if (contrast > 1.0f) {   // all receivers identical -> this frame has no direction
+    for (size_t i = 0; i < N; i++) {
+      float w = (f.s[i] - floorUs) / contrast;
+      f.x += w * cosA[i];
+      f.y += w * sinA[i];
+    }
   }
   return FRAME_OK;
 }
